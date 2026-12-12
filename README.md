@@ -46,8 +46,13 @@ reaches the app within that minute.
 - `auth.ManageURL(orgID)` is kai-auth's page for an org's members.
 - `auth.User`, `auth.Org` and `auth.Members` call kai-auth's service API.
 
-A test signs a request in without kai-auth:
+A Go handler test signs a request in without kai-auth:
 `r.WithContext(kaiauth.WithIdentity(r.Context(), identity))`.
+
+A browser walk runs the real middleware instead: `kaiauthtest.NewFake()`
+answers kai-auth's service API for the people it is given (point the app's
+`Issuer` at it), and `kaiauthtest.StartSession` writes the session a sign-in
+would have, returning the cookie value.
 
 ## Versions
 
