@@ -1,0 +1,3 @@
+- These are the public client libraries for kai-auth (private, `kiasaki/kai-auth`). Nothing here may depend on the server, and nothing secret belongs here.
+- The gate: `make test` (go vet and go test). kai-auth's own end-to-end tests (`app/oidc_test.go`) run this client against the real provider: after a change, tag a version and bump it there.
+- Changes land on `main` by fast-forward; never force-push or rewrite it, and never move a tag.
