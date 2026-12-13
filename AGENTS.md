@@ -1,3 +1,5 @@
 - These are the public client libraries for kai-auth (private, `kiasaki/kai-auth`). Nothing here may depend on the server, and nothing secret belongs here.
-- The gate: `make test` (go vet and go test). kai-auth's own end-to-end tests (`app/oidc_test.go`) run this client against the real provider: after a change, tag a version and bump it there.
-- Changes land on `main` by fast-forward; never force-push or rewrite it, and never move a tag.
+- This directory is `sdks/auth/` in the `kaicafe/kai` monorepo; the public `kiasaki/kai-auth-sdks` is a one-way mirror of it. Never edit or push to the mirror.
+- The gate: `make test-ci` (gofmt, go vet and go test); `make test-race` runs weekly in CI (`.github/workflows/sdk-auth.yml` at the repo root), and `make test` runs both. Every service's `go.mod` replaces the module with `../sdks/auth`, so a client change and its consumers' changes land in one commit, and kai-auth's end-to-end tests (`auth/app/oidc_test.go`) run against it in that commit.
+- A push to the monorepo's `main` publishes this directory's split history to the mirror's `main`. A release is a monorepo tag `sdks/auth/vX.Y.Z`, published to the mirror as `vX.Y.Z`.
+- Changes land on the monorepo's `main` by fast-forward; never force-push or rewrite it, and never move a tag.

@@ -2,7 +2,7 @@
 
 Client libraries for signing people into a Kai app through
 [kai-auth](https://account.kai.cafe), the one Kai account. The server is
-private; these libraries are public so every app and its CI fetch them like any
+private; these libraries are public so any app and its CI fetch them like any
 other module.
 
 ## Go
@@ -56,5 +56,8 @@ would have, returning the cookie value.
 
 ## Versions
 
-A change here is tagged (`v0.x.y`) and then bumped in kai-auth, whose
-end-to-end tests run the client against the real provider.
+The source lives in `sdks/auth/` of the Kai monorepo, next to kai-auth and the
+apps that use it; this repository is a mirror published from there, so do not
+open changes against it. A release is tagged `vX.Y.Z` here when the monorepo
+tags `sdks/auth/vX.Y.Z`. kai-auth's end-to-end tests run the client against
+the real provider in the same commit as every change.
