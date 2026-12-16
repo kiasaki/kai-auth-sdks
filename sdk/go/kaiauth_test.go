@@ -1,10 +1,13 @@
 package kaiauth
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -94,4 +97,55 @@ func TestOrgRoles(t *testing.T) {
 			t.Errorf("%s: IsAdmin %v IsOwner %v", role, org.IsAdmin(), org.IsOwner())
 		}
 	}
+}
+
+func TestGitHubLoginAndPersonalOrgFieldsDecode(t *testing.T) {
+	client := offlineClient(t)
+	client.cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"user":{"id":"7","name":"Ada","email":"ada@example.test","identities":[{"provider":"github","subject":"1158933","login":"kiasaki","avatar_url":"https://example.test/a.png"}]},"orgs":[{"id":"9","name":"Personal","slug":"kiasaki","role":"owner","personal":true}],"sessions_revoked_at":null}`
+		return response(http.StatusOK, body), nil
+	})}
+	snap, err := client.User(context.Background(), "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.User.GitHubLogin() != "kiasaki" || len(snap.Orgs) != 1 || !snap.Orgs[0].Personal {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
+
+func TestOrgByIdentityAndBindMapRefusals(t *testing.T) {
+	var paths []string
+	client := offlineClient(t)
+	client.cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/v1/orgs/by-identity/github/261954401":
+			return response(http.StatusNotFound, `{}`), nil
+		case "/v1/orgs/42/identities/github":
+			return response(http.StatusConflict, `{}`), nil
+		default:
+			if r.Method == http.MethodPut {
+				return response(http.StatusOK, `{"id":"42","name":"Acme","slug":"acme","domain":"","personal":false,"identities":[{"provider":"github","subject":"261954401","login":"acme"}]}`), nil
+			}
+			return response(http.StatusNotFound, `{}`), nil
+		}
+	})}
+	if org, err := client.OrgByIdentity(context.Background(), "github", "261954401"); err != nil || org != nil {
+		t.Fatalf("unbound identity = %+v, %v", org, err)
+	}
+	if _, err := client.BindOrgIdentity(context.Background(), "42", "github", "261954401", "acme", "7"); !errors.Is(err, ErrIdentityConflict) {
+		t.Fatalf("conflict err = %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("paths = %v", paths)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func response(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}
 }

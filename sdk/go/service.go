@@ -1,8 +1,10 @@
 package kaiauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,13 +14,30 @@ import (
 // The service API: what an app asks kai-auth about people and orgs outside a
 // browser request, authenticated with its client credentials.
 
+// OrgIdentity is one external account bound to an org in kai-auth.
+type OrgIdentity struct {
+	Provider string `json:"provider"`
+	Subject  string `json:"subject"`
+	Login    string `json:"login"`
+}
+
 // OrgInfo is an org as kai-auth knows it.
 type OrgInfo struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Slug   string `json:"slug"`
-	Domain string `json:"domain"`
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	Slug       string        `json:"slug"`
+	Domain     string        `json:"domain"`
+	Personal   bool          `json:"personal"`
+	Identities []OrgIdentity `json:"identities"`
 }
+
+var (
+	// ErrIdentityConflict means the GitHub account or the org already has an
+	// identity binding on kai-auth.
+	ErrIdentityConflict = errors.New("kaiauth: identity is already bound")
+	// ErrNotAllowed means the actor named in the bind is not an org admin.
+	ErrNotAllowed = errors.New("kaiauth: actor is not an org admin")
+)
 
 // Member is one person in an org.
 type Member struct {
@@ -46,6 +65,61 @@ func (c *Client) Org(ctx context.Context, orgID string) (*OrgInfo, error) {
 		return nil, err
 	}
 	return &org, nil
+}
+
+// OrgByIdentity reads the org a provider identity is bound to. An unbound
+// identity is nil, nil.
+func (c *Client) OrgByIdentity(ctx context.Context, provider, subject string) (*OrgInfo, error) {
+	var org OrgInfo
+	found, err := c.get(ctx, "/v1/orgs/by-identity/"+url.PathEscape(provider)+"/"+url.PathEscape(subject), &org)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &org, nil
+}
+
+// BindOrgIdentity binds one provider identity to an org on behalf of an org
+// admin. kai-auth refuses a conflict with ErrIdentityConflict and a non-admin
+// actor with ErrNotAllowed. A missing org is nil, nil.
+func (c *Client) BindOrgIdentity(ctx context.Context, orgID, provider, subject, login, actorUserID string) (*OrgInfo, error) {
+	raw, err := json.Marshal(map[string]string{
+		"subject": subject, "login": login, "actor_user_id": actorUserID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	path := "/v1/orgs/" + url.PathEscape(orgID) + "/identities/" + url.PathEscape(provider)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.cfg.Issuer+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(c.cfg.ClientID, c.cfg.ClientSecret)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("kaiauth: %s: %w", path, err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	switch res.StatusCode {
+	case http.StatusOK:
+		var org OrgInfo
+		if err := json.Unmarshal(body, &org); err != nil {
+			return nil, err
+		}
+		return &org, nil
+	case http.StatusNotFound:
+		return nil, nil
+	case http.StatusConflict:
+		return nil, ErrIdentityConflict
+	case http.StatusForbidden:
+		return nil, ErrNotAllowed
+	default:
+		return nil, fmt.Errorf("kaiauth: %s answered %d", path, res.StatusCode)
+	}
 }
 
 // Members lists an org's members and their roles.

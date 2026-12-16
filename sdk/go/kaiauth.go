@@ -87,17 +87,37 @@ type Config struct {
 	HTTPClient *http.Client
 }
 
+// UserIdentity is one external account linked to a person in kai-auth.
+type UserIdentity struct {
+	Provider  string `json:"provider"`
+	Subject   string `json:"subject"`
+	Login     string `json:"login"`
+	AvatarURL string `json:"avatar_url"`
+}
+
 type User struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Email      string         `json:"email"`
+	Identities []UserIdentity `json:"identities,omitempty"`
+}
+
+// GitHubLogin is the linked GitHub account's login, or "" when none is linked.
+func (u User) GitHubLogin() string {
+	for _, identity := range u.Identities {
+		if identity.Provider == "github" {
+			return identity.Login
+		}
+	}
+	return ""
 }
 
 type Org struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Slug string `json:"slug"`
-	Role string `json:"role"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Slug     string `json:"slug"`
+	Role     string `json:"role"`
+	Personal bool   `json:"personal,omitempty"`
 }
 
 // IsAdmin is the role apps gate settings and machine credentials on.

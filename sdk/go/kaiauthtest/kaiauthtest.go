@@ -24,28 +24,74 @@ import (
 	kaiauth "github.com/kiasaki/kai-auth-sdks/sdk/go"
 )
 
-// Fake is kai-auth's service API for a fixed set of people. Point the app's
-// kaiauth Issuer at it. It checks no client credentials and has no OIDC
+// Fake is kai-auth's service API for a fixed set of people and orgs. Point the
+// app's kaiauth Issuer at it. It checks no client credentials and has no OIDC
 // endpoints: signing in through it is not possible, only being signed in.
 type Fake struct {
-	mu    sync.Mutex
-	users map[string]kaiauth.Snapshot
+	mu         sync.Mutex
+	users      map[string]kaiauth.Snapshot
+	orgs       map[string]kaiauth.OrgInfo
+	identities map[string]string
 }
 
-// NewFake holds no one yet; Put adds people.
-func NewFake() *Fake { return &Fake{users: map[string]kaiauth.Snapshot{}} }
+// NewFake holds no one yet; Put adds people and PutOrg adds org details.
+func NewFake() *Fake {
+	return &Fake{
+		users:      map[string]kaiauth.Snapshot{},
+		orgs:       map[string]kaiauth.OrgInfo{},
+		identities: map[string]string{},
+	}
+}
+
+func identityKey(provider, subject string) string { return provider + "\x00" + subject }
 
 // Put adds or replaces one person's snapshot: who they are and their orgs.
 func (f *Fake) Put(snap kaiauth.Snapshot) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.users[snap.User.ID] = snap
+	for _, org := range snap.Orgs {
+		info, ok := f.orgs[org.ID]
+		if !ok {
+			info = kaiauth.OrgInfo{ID: org.ID, Identities: []kaiauth.OrgIdentity{}}
+		}
+		info.Name, info.Slug, info.Personal = org.Name, org.Slug, org.Personal
+		f.orgs[org.ID] = info
+	}
 }
 
-// ServeHTTP answers GET /v1/users/{id}, and 404 for anyone it does not hold.
+// PutOrg adds or replaces one org's details, including its identity bindings.
+func (f *Fake) PutOrg(org kaiauth.OrgInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if org.Identities == nil {
+		org.Identities = []kaiauth.OrgIdentity{}
+	}
+	f.orgs[org.ID] = org
+	for _, identity := range org.Identities {
+		f.identities[identityKey(identity.Provider, identity.Subject)] = org.ID
+	}
+}
+
+// ServeHTTP answers the service API routes for the people and orgs it holds.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/users/"):
+		f.serveUser(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/by-identity/"):
+		f.serveOrgByIdentity(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/"):
+		f.serveOrg(w, r)
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/orgs/"):
+		f.serveBindOrgIdentity(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *Fake) serveUser(w http.ResponseWriter, r *http.Request) {
 	id, ok := strings.CutPrefix(r.URL.Path, "/v1/users/")
-	if r.Method != http.MethodGet || !ok {
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -56,8 +102,109 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	writeFakeJSON(w, http.StatusOK, snap)
+}
+
+func (f *Fake) serveOrgByIdentity(w http.ResponseWriter, r *http.Request) {
+	rest, _ := strings.CutPrefix(r.URL.Path, "/v1/orgs/by-identity/")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	orgID, found := f.identities[identityKey(parts[0], parts[1])]
+	org := f.orgs[orgID]
+	f.mu.Unlock()
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	writeFakeJSON(w, http.StatusOK, org)
+}
+
+func (f *Fake) serveOrg(w http.ResponseWriter, r *http.Request) {
+	id, ok := strings.CutPrefix(r.URL.Path, "/v1/orgs/")
+	if !ok || strings.Contains(id, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	org, found := f.orgs[id]
+	f.mu.Unlock()
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	writeFakeJSON(w, http.StatusOK, org)
+}
+
+func (f *Fake) serveBindOrgIdentity(w http.ResponseWriter, r *http.Request) {
+	rest, _ := strings.CutPrefix(r.URL.Path, "/v1/orgs/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 || parts[1] != "identities" {
+		http.NotFound(w, r)
+		return
+	}
+	orgID, provider := parts[0], parts[2]
+	var body struct {
+		Subject string `json:"subject"`
+		Login   string `json:"login"`
+		ActorID string `json:"actor_user_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Subject == "" {
+		writeFakeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": map[string]string{"code": "validation_failed"}})
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	org, found := f.orgs[orgID]
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	allowed := false
+	for _, snap := range f.users {
+		if snap.User.ID != body.ActorID {
+			continue
+		}
+		for _, memberOrg := range snap.Orgs {
+			if memberOrg.ID == orgID && (memberOrg.Role == kaiauth.RoleOwner || memberOrg.Role == kaiauth.RoleAdmin) {
+				allowed = true
+			}
+		}
+	}
+	if !allowed {
+		writeFakeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"code": "forbidden"}})
+		return
+	}
+	if bound, taken := f.identities[identityKey(provider, body.Subject)]; taken && bound != orgID {
+		writeFakeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "identity_conflict"}})
+		return
+	}
+	for i, identity := range org.Identities {
+		if identity.Provider != provider {
+			continue
+		}
+		if identity.Subject != body.Subject {
+			writeFakeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "identity_conflict"}})
+			return
+		}
+		org.Identities[i].Login = body.Login
+		f.orgs[orgID] = org
+		writeFakeJSON(w, http.StatusOK, org)
+		return
+	}
+	org.Identities = append(org.Identities, kaiauth.OrgIdentity{Provider: provider, Subject: body.Subject, Login: body.Login})
+	f.orgs[orgID] = org
+	f.identities[identityKey(provider, body.Subject)] = orgID
+	writeFakeJSON(w, http.StatusOK, org)
+}
+
+func writeFakeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(snap)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
 }
 
 // StartSession writes a kaiauth session for userID, working in orgID, into the
