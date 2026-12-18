@@ -149,3 +149,107 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 func response(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}
 }
+
+func TestDeviceAuthorizationAndTokenSubject(t *testing.T) {
+	var forms []string
+	var authHeaders []string
+	client := offlineClient(t)
+	client.cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			return response(http.StatusOK, `{"issuer":"https://account.example.test","authorization_endpoint":"https://account.example.test/oidc/authorize","token_endpoint":"https://account.example.test/oidc/token","jwks_uri":"https://account.example.test/oidc/keys","userinfo_endpoint":"https://account.example.test/oidc/userinfo","device_authorization_endpoint":"https://account.example.test/oidc/device_authorization"}`), nil
+		case "/oidc/device_authorization":
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			_ = r.ParseForm()
+			forms = append(forms, "start:"+r.Form.Get("scope"))
+			return response(http.StatusOK, `{"device_code":"dev-1","user_code":"ABCD-EFGH","verification_uri":"https://account.example.test/device","verification_uri_complete":"https://account.example.test/device?user_code=ABCD-EFGH","expires_in":600,"interval":5}`), nil
+		case "/oidc/token":
+			_ = r.ParseForm()
+			forms = append(forms, r.Form.Get("grant_type")+":"+r.Form.Get("device_code"))
+			if r.Form.Get("device_code") == "pending" {
+				return response(http.StatusBadRequest, `{"error":"authorization_pending"}`), nil
+			}
+			return response(http.StatusOK, `{"access_token":"at-1","token_type":"Bearer","expires_in":3600}`), nil
+		case "/oidc/userinfo":
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			if r.Header.Get("Authorization") != "Bearer at-1" {
+				return response(http.StatusUnauthorized, `{}`), nil
+			}
+			return response(http.StatusOK, `{"sub":"42"}`), nil
+		}
+		return response(http.StatusNotFound, `{}`), nil
+	})}
+
+	auth, err := client.StartDeviceAuthorization(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.UserCode != "ABCD-EFGH" || auth.VerificationURI != "https://account.example.test/device" || auth.Interval != 5 {
+		t.Fatalf("authorization = %+v", auth)
+	}
+	if _, err := client.PollDeviceToken(context.Background(), "pending"); err == nil {
+		t.Fatal("pending poll succeeded")
+	} else {
+		var deviceErr *DeviceTokenError
+		if !errors.As(err, &deviceErr) || !deviceErr.Pending() {
+			t.Fatalf("pending error = %v", err)
+		}
+	}
+	token, err := client.PollDeviceToken(context.Background(), "dev-1")
+	if err != nil || token.AccessToken != "at-1" {
+		t.Fatalf("token = %+v, %v", token, err)
+	}
+	subject, err := client.TokenSubject(context.Background(), "at-1")
+	if err != nil || subject != "42" {
+		t.Fatalf("subject = %q, %v", subject, err)
+	}
+	if _, err := client.TokenSubject(context.Background(), "wrong"); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("wrong token error = %v", err)
+	}
+	if len(authHeaders) != 3 || !strings.HasPrefix(authHeaders[0], "Basic ") || authHeaders[1] != "Bearer at-1" || authHeaders[2] != "Bearer wrong" {
+		t.Fatalf("auth headers = %v", authHeaders)
+	}
+	if len(forms) != 3 || forms[0] != "start:openid profile email" || forms[1] != "urn:ietf:params:oauth:grant-type:device_code:pending" {
+		t.Fatalf("forms = %v", forms)
+	}
+}
+
+func TestPublicDeviceClientSendsItsIDAndNoSecret(t *testing.T) {
+	var forms []string
+	var authHeaders []string
+	client, err := NewDeviceClient("https://account.example.test/", "kai-bot-device", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			return response(http.StatusOK, `{"issuer":"https://account.example.test","authorization_endpoint":"https://account.example.test/oidc/authorize","token_endpoint":"https://account.example.test/oidc/token","jwks_uri":"https://account.example.test/oidc/keys","userinfo_endpoint":"https://account.example.test/oidc/userinfo","device_authorization_endpoint":"https://account.example.test/oidc/device_authorization"}`), nil
+		case "/oidc/device_authorization":
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			_ = r.ParseForm()
+			forms = append(forms, r.Form.Get("client_id")+"|"+r.Form.Get("client_secret"))
+			return response(http.StatusOK, `{"device_code":"dev-1","user_code":"ABCD-EFGH","verification_uri":"https://account.example.test/device","expires_in":600,"interval":5}`), nil
+		case "/oidc/token":
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			_ = r.ParseForm()
+			forms = append(forms, r.Form.Get("client_id")+"|"+r.Form.Get("client_secret"))
+			return response(http.StatusOK, `{"access_token":"at-1","token_type":"Bearer","expires_in":3600}`), nil
+		}
+		return response(http.StatusNotFound, `{}`), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.StartDeviceAuthorization(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PollDeviceToken(context.Background(), "dev-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(authHeaders) != 2 || authHeaders[0] != "" || authHeaders[1] != "" {
+		t.Fatalf("public device flow sent Authorization: %v", authHeaders)
+	}
+	if len(forms) != 2 || forms[0] != "kai-bot-device|" || forms[1] != "kai-bot-device|" {
+		t.Fatalf("public device forms = %v", forms)
+	}
+	if _, err := NewDeviceClient("", "id", nil); err == nil {
+		t.Fatal("NewDeviceClient accepted an empty issuer")
+	}
+}

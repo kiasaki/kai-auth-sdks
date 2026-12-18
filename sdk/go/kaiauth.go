@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -206,10 +207,31 @@ func New(cfg Config) (*Client, error) {
 	return &Client{cfg: cfg, snapshots: map[string]cachedSnapshot{}, credits: map[string]cachedCredit{}, creditTTL: cfg.CreditTTL, pricingTTL: cfg.PricingTTL, now: time.Now}, nil
 }
 
+// NewDeviceClient creates a client for a native app or a CLI: it needs only
+// kai-auth's issuer and the public client id, and no database or callback. It
+// is for the device authorization grant (StartDeviceAuthorization and
+// PollDeviceToken).
+func NewDeviceClient(issuer, clientID string, httpClient *http.Client) (*Client, error) {
+	issuer = strings.TrimRight(issuer, "/")
+	if issuer == "" || clientID == "" {
+		return nil, errors.New("kaiauth: Issuer and ClientID are required")
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	return &Client{
+		cfg:       Config{Issuer: issuer, ClientID: clientID, HTTPClient: httpClient},
+		snapshots: map[string]cachedSnapshot{}, credits: map[string]cachedCredit{},
+		now: time.Now,
+	}, nil
+}
+
 type discovery struct {
-	verifier *oidc.IDTokenVerifier
-	oauth    oauth2.Config
-	endSess  string
+	verifier   *oidc.IDTokenVerifier
+	oauth      oauth2.Config
+	endSess    string
+	deviceAuth string
+	userinfo   string
 }
 
 // discover reads kai-auth's discovery document once; a failure is retried on
@@ -225,7 +247,9 @@ func (c *Client) discover(ctx context.Context) (*discovery, error) {
 		return nil, fmt.Errorf("kaiauth: discovery at %s: %w", c.cfg.Issuer, err)
 	}
 	var extra struct {
-		EndSession string `json:"end_session_endpoint"`
+		EndSession                  string `json:"end_session_endpoint"`
+		DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
+		UserinfoEndpoint            string `json:"userinfo_endpoint"`
 	}
 	_ = provider.Claims(&extra)
 	c.discovered = &discovery{
@@ -237,7 +261,9 @@ func (c *Client) discover(ctx context.Context) (*discovery, error) {
 			RedirectURL:  c.cfg.PublicURL + CallbackPath,
 			Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
 		},
-		endSess: extra.EndSession,
+		endSess:    extra.EndSession,
+		deviceAuth: extra.DeviceAuthorizationEndpoint,
+		userinfo:   extra.UserinfoEndpoint,
 	}
 	return c.discovered, nil
 }
@@ -400,6 +426,238 @@ func (c *Client) SignOut(w http.ResponseWriter, r *http.Request) string {
 		"client_id":                {c.cfg.ClientID},
 		"post_logout_redirect_uri": {c.cfg.PublicURL + "/"},
 	}.Encode()
+}
+
+// ErrInvalidToken is returned by TokenSubject when kai-auth does not accept the
+// access token.
+var ErrInvalidToken = errors.New("kaiauth: access token is not valid")
+
+// TokenSubject asks kai-auth who an access token belongs to (GET userinfo).
+// Device sign-in uses it to turn the access token kai-auth issued into the
+// person's kai-auth id before creating the app session.
+func (c *Client) TokenSubject(ctx context.Context, accessToken string) (string, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return "", ErrInvalidToken
+	}
+	d, err := c.discover(ctx)
+	if err != nil {
+		return "", err
+	}
+	if d.userinfo == "" {
+		return "", errors.New("kaiauth: discovery advertises no userinfo_endpoint")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.userinfo, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", ErrInvalidToken
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("kaiauth: userinfo answered HTTP %d", resp.StatusCode)
+	}
+	var answer struct {
+		Subject string `json:"sub"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer); err != nil {
+		return "", fmt.Errorf("kaiauth: userinfo answer: %w", err)
+	}
+	if answer.Subject == "" {
+		return "", ErrInvalidToken
+	}
+	return answer.Subject, nil
+}
+
+// IdentityFromToken resolves a kai-auth access token (one a device flow or
+// another OAuth grant issued) into the person's identity, including their
+// organizations. It returns ErrInvalidToken when kai-auth does not accept the
+// token.
+func (c *Client) IdentityFromToken(ctx context.Context, accessToken string) (*Identity, error) {
+	subject, err := c.TokenSubject(ctx, accessToken)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := c.User(ctx, subject)
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil || snap.User.ID == "" {
+		return nil, ErrInvalidToken
+	}
+	if snap.SessionsRevokedAt != nil && !time.Now().After(*snap.SessionsRevokedAt) {
+		return nil, ErrInvalidToken
+	}
+	return newIdentity(snap, "", ""), nil
+}
+
+// DeviceAuthorization is the device flow's first answer (RFC 8628).
+type DeviceAuthorization struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+// DeviceTokenError is a non-success device token answer. authorization_pending,
+// slow_down, access_denied and expired_token are the RFC 8628 polling outcomes.
+type DeviceTokenError struct {
+	Code        string
+	Description string
+}
+
+func (e *DeviceTokenError) Error() string {
+	if e.Description != "" {
+		return "kaiauth: device token " + e.Code + ": " + e.Description
+	}
+	return "kaiauth: device token " + e.Code
+}
+
+func (e *DeviceTokenError) Pending() bool  { return e.Code == "authorization_pending" }
+func (e *DeviceTokenError) SlowDown() bool { return e.Code == "slow_down" }
+func (e *DeviceTokenError) Denied() bool   { return e.Code == "access_denied" }
+func (e *DeviceTokenError) Expired() bool  { return e.Code == "expired_token" }
+
+// DeviceToken is what a successful device grant answers. The app only needs the
+// access token: TokenSubject turns it into a kai-auth user id, and CreateSession
+// mints the app's own session.
+type DeviceToken struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int    `json:"expires_in"`
+	Scope       string `json:"scope"`
+}
+
+// StartDeviceAuthorization begins a device sign-in. The person approves the
+// returned user code in kai-auth's browser page; PollDeviceToken then waits for
+// that approval.
+func (c *Client) StartDeviceAuthorization(ctx context.Context) (*DeviceAuthorization, error) {
+	d, err := c.discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if d.deviceAuth == "" {
+		return nil, errors.New("kaiauth: discovery advertises no device_authorization_endpoint")
+	}
+	form := url.Values{"scope": {oidc.ScopeOpenID + " profile email"}}
+	if c.cfg.ClientSecret == "" {
+		form.Set("client_id", c.cfg.ClientID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.deviceAuth, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if c.cfg.ClientSecret != "" {
+		req.SetBasicAuth(c.cfg.ClientID, c.cfg.ClientSecret)
+	}
+	resp, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("kaiauth: device authorization answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var answer DeviceAuthorization
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return nil, fmt.Errorf("kaiauth: device authorization answer: %w", err)
+	}
+	if answer.DeviceCode == "" || answer.UserCode == "" || answer.VerificationURI == "" {
+		return nil, errors.New("kaiauth: device authorization answer is missing a code or verification URI")
+	}
+	if answer.Interval <= 0 {
+		answer.Interval = 5
+	}
+	if answer.ExpiresIn <= 0 {
+		answer.ExpiresIn = 600
+	}
+	if answer.VerificationURIComplete == "" {
+		answer.VerificationURIComplete = answer.VerificationURI
+	}
+	return &answer, nil
+}
+
+// PollDeviceToken asks once whether the person approved the device code. The
+// RFC 8628 waiting answers come back as *DeviceTokenError with Pending,
+// SlowDown, Denied or Expired true.
+func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string) (*DeviceToken, error) {
+	d, err := c.discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	form := url.Values{
+		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+		"device_code": {deviceCode},
+	}
+	if c.cfg.ClientSecret == "" {
+		form.Set("client_id", c.cfg.ClientID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.oauth.Endpoint.TokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if c.cfg.ClientSecret != "" {
+		req.SetBasicAuth(c.cfg.ClientID, c.cfg.ClientSecret)
+	}
+	resp, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusOK {
+		var token DeviceToken
+		if err := json.Unmarshal(body, &token); err != nil {
+			return nil, fmt.Errorf("kaiauth: device token answer: %w", err)
+		}
+		if token.AccessToken == "" {
+			return nil, errors.New("kaiauth: device token answer has no access_token")
+		}
+		return &token, nil
+	}
+	var oauthErr struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &oauthErr)
+	if oauthErr.Error != "" {
+		return nil, &DeviceTokenError{Code: oauthErr.Error, Description: oauthErr.Description}
+	}
+	return nil, fmt.Errorf("kaiauth: device token answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+// CreateSession stores a browser session for a signed-in kai-auth person and
+// returns the cookie token. Device sign-in uses it so the same sign-in opens
+// the app's pages as well as the socket.
+func (c *Client) CreateSession(ctx context.Context, userID, activeOrgID string) (string, error) {
+	if userID == "" {
+		return "", errors.New("kaiauth: user id is required")
+	}
+	token := randomToken()
+	_, err := c.cfg.DB.ExecContext(ctx, `INSERT INTO kaiauth_sessions(token_hash,user_id,active_org_id,expires_at)
+		VALUES($1,$2,$3,$4)`, hashToken(token), userID, activeOrgID, c.now().Add(sessionLifetime))
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// SetSessionCookie writes the session cookie for a token CreateSession made.
+func (c *Client) SetSessionCookie(w http.ResponseWriter, token string) {
+	c.setCookie(w, c.cfg.CookieName, token, int(sessionLifetime.Seconds()))
 }
 
 // ManageURL is kai-auth's page for an org: members, invitations, domain.
