@@ -85,6 +85,9 @@ type Config struct {
 	OnSignIn func(ctx context.Context, identity *Identity) error
 	// HTTPClient talks to kai-auth; default has a 10s timeout.
 	HTTPClient *http.Client
+	// CreditTTL is how long a credit snapshot is cached; default 5s. A ledger
+	// flush invalidates the org's cached snapshot immediately.
+	CreditTTL time.Duration
 }
 
 // UserIdentity is one external account linked to a person in kai-auth.
@@ -155,6 +158,10 @@ type Client struct {
 	mu        sync.Mutex
 	snapshots map[string]cachedSnapshot
 	now       func() time.Time
+
+	creditMu  sync.Mutex
+	credits   map[string]cachedCredit
+	creditTTL time.Duration
 }
 
 type cachedSnapshot struct {
@@ -181,7 +188,10 @@ func New(cfg Config) (*Client, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Client{cfg: cfg, snapshots: map[string]cachedSnapshot{}, now: time.Now}, nil
+	if cfg.CreditTTL <= 0 {
+		cfg.CreditTTL = 5 * time.Second
+	}
+	return &Client{cfg: cfg, snapshots: map[string]cachedSnapshot{}, credits: map[string]cachedCredit{}, creditTTL: cfg.CreditTTL, now: time.Now}, nil
 }
 
 type discovery struct {
@@ -374,6 +384,14 @@ func (c *Client) SignOut(w http.ResponseWriter, r *http.Request) string {
 }
 
 // ManageURL is kai-auth's page for an org: members, invitations, domain.
+// BillingURL is the shared-wallet dashboard in kai-auth for orgID.
+func (c *Client) BillingURL(orgID string) string {
+	if orgID == "" {
+		return c.cfg.Issuer + "/"
+	}
+	return c.cfg.Issuer + "/orgs/" + url.PathEscape(orgID) + "/billing"
+}
+
 func (c *Client) ManageURL(orgID string) string {
 	if orgID == "" {
 		return c.cfg.Issuer + "/"

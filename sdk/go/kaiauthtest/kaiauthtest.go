@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,17 @@ type Fake struct {
 	users      map[string]kaiauth.Snapshot
 	orgs       map[string]kaiauth.OrgInfo
 	identities map[string]string
+	credits    map[string]fakeCredit
+	ledger     map[string]map[string]kaiauth.LedgerEntry // org -> app+external
+	ledgerSeq  int64
+	entries    []kaiauth.LedgerEntry
+}
+
+type fakeCredit struct {
+	balance  int64
+	byApp    map[string]int64
+	budget   *int64
+	currency string
 }
 
 // NewFake holds no one yet; Put adds people and PutOrg adds org details.
@@ -40,7 +52,50 @@ func NewFake() *Fake {
 		users:      map[string]kaiauth.Snapshot{},
 		orgs:       map[string]kaiauth.OrgInfo{},
 		identities: map[string]string{},
+		credits:    map[string]fakeCredit{},
+		ledger:     map[string]map[string]kaiauth.LedgerEntry{},
 	}
+}
+
+func (f *Fake) creditState(orgID string) fakeCredit {
+	st, ok := f.credits[orgID]
+	if !ok {
+		st = fakeCredit{currency: "usd", byApp: map[string]int64{}}
+		f.credits[orgID] = st
+	}
+	if st.byApp == nil {
+		st.byApp = map[string]int64{}
+	}
+	if st.currency == "" {
+		st.currency = "usd"
+	}
+	return st
+}
+
+// PutCredit sets an org's wallet balance and optional budget in the fake.
+func (f *Fake) PutCredit(orgID string, balanceMicros int64, budgetRemaining *int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.creditState(orgID)
+	st.balance = balanceMicros
+	st.budget = budgetRemaining
+	f.credits[orgID] = st
+}
+
+// PutAppBalance sets the per-app balance included in credit responses.
+func (f *Fake) PutAppBalance(orgID, app string, micros int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.creditState(orgID)
+	st.byApp[app] = micros
+	f.credits[orgID] = st
+}
+
+// Ledger returns the entries posted to the fake, oldest first.
+func (f *Fake) Ledger() []kaiauth.LedgerEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]kaiauth.LedgerEntry(nil), f.entries...)
 }
 
 func identityKey(provider, subject string) string { return provider + "\x00" + subject }
@@ -76,10 +131,14 @@ func (f *Fake) PutOrg(org kaiauth.OrgInfo) {
 // ServeHTTP answers the service API routes for the people and orgs it holds.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/ledger":
+		f.servePostLedger(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/users/"):
 		f.serveUser(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/by-identity/"):
 		f.serveOrgByIdentity(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/") && strings.HasSuffix(r.URL.Path, "/credit"):
+		f.serveCredit(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/"):
 		f.serveOrg(w, r)
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/orgs/"):
@@ -87,6 +146,77 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *Fake) serveCredit(w http.ResponseWriter, r *http.Request) {
+	rest, _ := strings.CutPrefix(r.URL.Path, "/v1/orgs/")
+	orgID := strings.TrimSuffix(rest, "/credit")
+	f.mu.Lock()
+	st := f.creditState(orgID)
+	org, found := f.orgs[orgID]
+	if !found {
+		// The wallet exists for an org even when identity details were never put.
+		org = kaiauth.OrgInfo{ID: orgID}
+	}
+	byApp := map[string]int64{}
+	for k, v := range st.byApp {
+		byApp[k] = v
+	}
+	balance := st.balance
+	budget := st.budget
+	currency := st.currency
+	f.mu.Unlock()
+	allowed := balance > 0 && (budget == nil || *budget > 0)
+	writeFakeJSON(w, http.StatusOK, kaiauth.Credit{
+		OrgID: org.ID, BalanceMicros: balance, AvailableMicros: balance,
+		BudgetRemainingMicros: budget, Currency: currency, Allowed: allowed, ByAppMicros: byApp,
+	})
+}
+
+func (f *Fake) servePostLedger(w http.ResponseWriter, r *http.Request) {
+	var entry kaiauth.LedgerPost
+	if err := json.NewDecoder(r.Body).Decode(&entry); err != nil || entry.OrgID == "" || entry.ExternalID == "" {
+		writeFakeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": map[string]string{"code": "validation_failed"}})
+		return
+	}
+	app, _, _ := r.BasicAuth()
+	if app == "" {
+		app = "app"
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	byOrg := f.ledger[entry.OrgID]
+	if byOrg == nil {
+		byOrg = map[string]kaiauth.LedgerEntry{}
+		f.ledger[entry.OrgID] = byOrg
+	}
+	key := app + "\x00" + entry.ExternalID
+	st := f.creditState(entry.OrgID)
+	if existing, ok := byOrg[key]; ok {
+		writeFakeJSON(w, http.StatusOK, kaiauth.LedgerResult{Entry: existing, Applied: false, BalanceMicros: st.balance})
+		return
+	}
+	f.ledgerSeq++
+	st.balance += entry.AmountMicros
+	st.byApp[app] += entry.AmountMicros
+	f.credits[entry.OrgID] = st
+	var userID *string
+	if entry.UserID != "" {
+		u := entry.UserID
+		userID = &u
+	}
+	row := kaiauth.LedgerEntry{
+		ID: Int64String(f.ledgerSeq), OrgID: entry.OrgID, App: app, UserID: userID, Kind: entry.Kind,
+		AmountMicros: entry.AmountMicros, BalanceAfterMicros: st.balance, ExternalID: entry.ExternalID,
+		Description: entry.Description, Meta: entry.Meta, CreatedAt: time.Now().UTC(),
+	}
+	byOrg[key] = row
+	f.entries = append(f.entries, row)
+	writeFakeJSON(w, http.StatusOK, kaiauth.LedgerResult{Entry: row, Applied: true, BalanceMicros: st.balance})
+}
+
+func Int64String(n int64) string {
+	return strconv.FormatInt(n, 10)
 }
 
 func (f *Fake) serveUser(w http.ResponseWriter, r *http.Request) {
