@@ -43,7 +43,7 @@ reaches the app within that minute.
 - `auth.CSRFToken(identity)` is the value the SPA sends as `X-Kai-CSRF`;
   `auth.CSRFValid(r)` checks it.
 - `kaiauth.LoginURL(path)` is where a signed-out page sends the browser.
-- `auth.ManageURL(orgID)` is kai-auth's page for an org's members.
+- `auth.ManageURL(orgID)` is kai-auth's page for an org's members (the `#org-<id>` section on its settings page); `ManageURL("")` is the account page.
 - `auth.User`, `auth.Org` and `auth.Members` call kai-auth's service API.
 
 A Go handler test signs a request in without kai-auth:

@@ -408,7 +408,7 @@ func (c *Client) ManageURL(orgID string) string {
 	if orgID == "" {
 		return c.cfg.Issuer + "/"
 	}
-	return c.cfg.Issuer + "/orgs/" + url.PathEscape(orgID)
+	return c.cfg.Issuer + "/#org-" + url.PathEscape(orgID)
 }
 
 type signinState struct {

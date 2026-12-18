@@ -161,6 +161,12 @@ func TestCreditCachesPerOrgAndMemberAndGateCountsHolds(t *testing.T) {
 	if got := client.BillingURL("org 1"); got != ts.URL+"/orgs/org%201/billing" {
 		t.Fatalf("BillingURL = %q", got)
 	}
+	if got := client.ManageURL("org 1"); got != ts.URL+"/#org-org%201" {
+		t.Fatalf("ManageURL = %q", got)
+	}
+	if got := client.ManageURL(""); got != ts.URL+"/" {
+		t.Fatalf("ManageURL(\"\") = %q", got)
+	}
 }
 
 func TestPostLedgerInvalidatesCreditCache(t *testing.T) {
