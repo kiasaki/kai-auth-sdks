@@ -249,6 +249,13 @@ func (c *Client) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+LogoutPath, c.handleLogout)
 }
 
+// HandleLogin, HandleCallback and HandleLogout are the sign-in routes for an
+// app that resolves its Client per request, so replacing the Client with one
+// pointed at a different public URL keeps the registered routes live.
+func (c *Client) HandleLogin(w http.ResponseWriter, r *http.Request)    { c.handleLogin(w, r) }
+func (c *Client) HandleCallback(w http.ResponseWriter, r *http.Request) { c.handleCallback(w, r) }
+func (c *Client) HandleLogout(w http.ResponseWriter, r *http.Request)   { c.handleLogout(w, r) }
+
 type identityKey struct{}
 
 // FromContext is the signed-in identity, or nil.
