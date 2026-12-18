@@ -209,6 +209,8 @@ func (f *Fake) servePostLedger(w http.ResponseWriter, r *http.Request) {
 		ID: Int64String(f.ledgerSeq), OrgID: entry.OrgID, App: app, UserID: userID, Kind: entry.Kind,
 		AmountMicros: entry.AmountMicros, BalanceAfterMicros: st.balance, ExternalID: entry.ExternalID,
 		Description: entry.Description, Meta: entry.Meta, CreatedAt: time.Now().UTC(),
+		Quantity: entry.Quantity, Unit: entry.Unit, UnitPriceMicros: entry.UnitPriceMicros,
+		UnitSize: entry.UnitSize, Pricing: entry.Pricing,
 	}
 	byOrg[key] = row
 	f.entries = append(f.entries, row)

@@ -67,11 +67,7 @@ type Price struct {
 // PriceCatalog is the app's copy of kai-auth's price catalog, keyed by meter.
 type PriceCatalog map[string]Price
 
-func (c PriceCatalog) price(meter string) (Price, error) {
-	p, ok := c[meter]
-	if !ok {
-		return Price{}, fmt.Errorf("kaiauth: no price for meter %q", meter)
-	}
+func normalizePrice(meter string, p Price) (Price, error) {
 	if p.Pricing == "" {
 		p.Pricing = "unit"
 	}
@@ -85,6 +81,14 @@ func (c PriceCatalog) price(meter string) (Price, error) {
 		return Price{}, fmt.Errorf("kaiauth: meter %q has a negative price", meter)
 	}
 	return p, nil
+}
+
+func (c PriceCatalog) price(meter string) (Price, error) {
+	p, ok := c[meter]
+	if !ok {
+		return Price{}, fmt.Errorf("kaiauth: no price for meter %q", meter)
+	}
+	return normalizePrice(meter, p)
 }
 
 func clonePriceCatalog(catalog PriceCatalog) PriceCatalog {
@@ -202,21 +206,37 @@ func (m *Meter) now() time.Time {
 	return time.Now().UTC()
 }
 
+// SetPrices replaces the meter's static price snapshot. It is safe to call
+// while requests are being recorded; a later priceFor sees the new catalog.
+func (m *Meter) SetPrices(catalog PriceCatalog) {
+	m.pricesMu.Lock()
+	m.Prices = clonePriceCatalog(catalog)
+	m.pricesMu.Unlock()
+}
+
+func (m *Meter) localPrice(meter string) (Price, bool, error) {
+	m.pricesMu.Lock()
+	p, ok := m.Prices[meter]
+	if !ok {
+		p, ok = m.fetched[meter]
+	}
+	m.pricesMu.Unlock()
+	if !ok {
+		return Price{}, false, nil
+	}
+	normalized, err := normalizePrice(meter, p)
+	return normalized, true, err
+}
+
 // priceFor returns the meter's price from Prices, falling back to the
 // Client's cached GET /v1/pricing catalog when the static catalog has no
 // entry. A price present but invalid in Prices is reported rather than
 // masked by a fetch.
 func (m *Meter) priceFor(ctx context.Context, meter string) (Price, error) {
-	m.pricesMu.Lock()
-	if _, ok := m.Prices[meter]; ok {
-		m.pricesMu.Unlock()
-		return m.Prices.price(meter)
+	p, ok, err := m.localPrice(meter)
+	if ok || err != nil {
+		return p, err
 	}
-	if _, ok := m.fetched[meter]; ok {
-		m.pricesMu.Unlock()
-		return m.fetched.price(meter)
-	}
-	m.pricesMu.Unlock()
 	if m.Client == nil {
 		return Price{}, fmt.Errorf("kaiauth: no price for meter %q", meter)
 	}
@@ -272,14 +292,16 @@ type rollupKey struct {
 // counters. A crash loses at most one flush window; a close job or a
 // settlement path that must be exact uses Add in its transaction instead.
 type MemoryMeter struct {
-	mu    sync.Mutex
-	meter *Meter
-	rows  map[rollupKey]*Increment
-	n     int
+	mu       sync.Mutex
+	flushMu  sync.Mutex
+	meter    *Meter
+	rows     map[rollupKey]*Increment
+	inflight map[rollupKey]*Increment
+	n        int
 }
 
 func NewMemoryMeter(m *Meter) *MemoryMeter {
-	return &MemoryMeter{meter: m, rows: map[rollupKey]*Increment{}}
+	return &MemoryMeter{meter: m, rows: map[rollupKey]*Increment{}, inflight: map[rollupKey]*Increment{}}
 }
 
 // Add buffers one increment. The price is checked here so a missing catalog
@@ -296,6 +318,21 @@ func (mm *MemoryMeter) Add(inc Increment) error {
 	if price.Pricing == "cost" {
 		accrued = inc.AccruedMicros
 	}
+	return mm.addValidated(inc, accrued)
+}
+
+// AddUnpriced buffers one increment without resolving its price, so a hot
+// path never reaches kai-auth. The price is resolved when the batch flushes;
+// a missing catalog entry fails the flush and restores the batch rather than
+// dropping the events. AccruedMicros is kept for cost-priced meters.
+func (mm *MemoryMeter) AddUnpriced(inc Increment) error {
+	if err := inc.validate(); err != nil {
+		return err
+	}
+	return mm.addValidated(inc, inc.AccruedMicros)
+}
+
+func (mm *MemoryMeter) addValidated(inc Increment, accrued int64) error {
 	day := inc.day()
 	key := rollupKey{org: inc.OrgID, user: inc.UserID, meter: inc.Meter, day: day}
 	mm.mu.Lock()
@@ -311,6 +348,43 @@ func (mm *MemoryMeter) Add(inc Increment) error {
 	return nil
 }
 
+// Buffered returns the unbilled charge held in memory for one org (and
+// optionally one member), using the meter's local price snapshot. It is the
+// in-flight part a credit gate must add to PendingMicros so a burst cannot
+// overspend between flushes. It reports an error rather than fetching a price
+// from kai-auth when the catalog has not been loaded yet.
+func (mm *MemoryMeter) Buffered(orgID, userID string) (Pending, error) {
+	mm.mu.Lock()
+	rows := make([]Increment, 0, len(mm.rows)+len(mm.inflight))
+	for k, row := range mm.rows {
+		if k.org == orgID {
+			rows = append(rows, *row)
+		}
+	}
+	for k, row := range mm.inflight {
+		if k.org == orgID {
+			rows = append(rows, *row)
+		}
+	}
+	mm.mu.Unlock()
+	var out Pending
+	for _, row := range rows {
+		price, ok, err := mm.meter.localPrice(row.Meter)
+		if err != nil {
+			return Pending{}, err
+		}
+		if !ok {
+			return Pending{}, fmt.Errorf("kaiauth: no price loaded for meter %q", row.Meter)
+		}
+		due := dueMicros(price.Pricing, row.Quantity, row.AccruedMicros, price.UnitPriceMicros, price.UnitSize)
+		out.Org += due
+		if userID != "" && row.UserID == userID {
+			out.User += due
+		}
+	}
+	return out, nil
+}
+
 // Pending is how many buffered increments are waiting to flush.
 func (mm *MemoryMeter) Pending() int {
 	mm.mu.Lock()
@@ -320,12 +394,17 @@ func (mm *MemoryMeter) Pending() int {
 
 // Flush writes every buffered row to the rollup. On a database error the
 // unwritten rows are merged back into the buffer and returned, so nothing
-// counted is dropped; a retry adds them once because the rows were removed
-// only after their upsert succeeded.
+// counted is dropped; a retry adds them once because the rows are removed
+// only after their upsert succeeded. Rows being flushed stay visible as
+// in-flight to Buffered, so a credit gate reading the rollup mid-flush never
+// sees a gap: it may briefly count a row twice, never zero times.
 func (mm *MemoryMeter) Flush(ctx context.Context, exec Execer) error {
+	mm.flushMu.Lock()
+	defer mm.flushMu.Unlock()
 	mm.mu.Lock()
 	pending := mm.rows
 	mm.rows = map[rollupKey]*Increment{}
+	mm.inflight = pending
 	mm.n = 0
 	mm.mu.Unlock()
 	keys := make([]rollupKey, 0, len(pending))
@@ -360,10 +439,18 @@ func (mm *MemoryMeter) Flush(ctx context.Context, exec Execer) error {
 				copy := *inc
 				mm.rows[k] = &copy
 			}
+			delete(mm.inflight, k)
 			mm.n++
 			mm.mu.Unlock()
+			continue
 		}
+		mm.mu.Lock()
+		delete(mm.inflight, k)
+		mm.mu.Unlock()
 	}
+	mm.mu.Lock()
+	mm.inflight = map[rollupKey]*Increment{}
+	mm.mu.Unlock()
 	return firstErr
 }
 

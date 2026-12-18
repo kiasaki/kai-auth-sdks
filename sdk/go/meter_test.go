@@ -337,3 +337,70 @@ func TestEnqueueOutboxMergesMeterFieldsIntoMeta(t *testing.T) {
 		t.Fatalf("lifted post = %+v", post)
 	}
 }
+
+type blockingExec struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingExec) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return staticResult{}, nil
+}
+
+func TestMemoryMeterBufferedAndInflightPending(t *testing.T) {
+	m := &Meter{Prices: PriceCatalog{
+		"requests": {Meter: "requests", Unit: "request", Pricing: "unit", UnitPriceMicros: 1_000_000, UnitSize: 5_000},
+		"cost":     {Meter: "cost", Unit: "token", Pricing: "cost"},
+	}}
+	mm := NewMemoryMeter(m)
+	day := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		if err := mm.AddUnpriced(Increment{OrgID: "org-1", Meter: "requests", Day: day, Quantity: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mm.AddUnpriced(Increment{OrgID: "org-1", UserID: "u-1", Meter: "cost", Day: day, Quantity: 10, AccruedMicros: 77}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mm.Buffered("org-1", "")
+	if err != nil || got.Org != 5*200+77 || got.User != 0 {
+		t.Fatalf("Buffered = (%+v, %v), want Org=%d User=0", got, err, 5*200+77)
+	}
+	got, err = mm.Buffered("org-1", "u-1")
+	if err != nil || got.User != 77 || got.Org != 5*200+77 {
+		t.Fatalf("Buffered member = (%+v, %v), want Org=%d User=77", got, err, 5*200+77)
+	}
+
+	// While a flush is in progress the rows are still counted as pending, and
+	// a replace of the price catalog is visible to the next Buffered call.
+	exec := &blockingExec{entered: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- mm.Flush(context.Background(), exec) }()
+	<-exec.entered
+	got, err = mm.Buffered("org-1", "")
+	if err != nil || got.Org != 5*200+77 {
+		t.Fatalf("Buffered during flush = (%+v, %v), want Org=%d", got, err, 5*200+77)
+	}
+	m.SetPrices(PriceCatalog{
+		"requests": {Meter: "requests", Unit: "request", Pricing: "unit", UnitPriceMicros: 2_000_000, UnitSize: 5_000},
+		"cost":     {Meter: "cost", Unit: "token", Pricing: "cost"},
+	})
+	if err := mm.AddUnpriced(Increment{OrgID: "org-1", Meter: "requests", Day: day, Quantity: 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = mm.Buffered("org-1", "")
+	if err != nil || got.Org != 5*400+77+400 {
+		t.Fatalf("Buffered after SetPrices/new row = (%+v, %v), want Org=%d", got, err, 5*400+77+400)
+	}
+	close(exec.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err = mm.Buffered("org-1", "")
+	if err != nil || got.Org != 400 {
+		t.Fatalf("Buffered after flush = (%+v, %v), want Org=400 (new row still buffered)", got, err)
+	}
+}
