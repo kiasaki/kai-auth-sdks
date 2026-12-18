@@ -88,6 +88,10 @@ type Config struct {
 	// CreditTTL is how long a credit snapshot is cached; default 5s. A ledger
 	// flush invalidates the org's cached snapshot immediately.
 	CreditTTL time.Duration
+	// PricingTTL is how long the price catalog from GET /v1/pricing is cached;
+	// default 5m. A rollup row snapshots its price on first write, so a fresh
+	// catalog only affects future days.
+	PricingTTL time.Duration
 }
 
 // UserIdentity is one external account linked to a person in kai-auth.
@@ -162,6 +166,11 @@ type Client struct {
 	creditMu  sync.Mutex
 	credits   map[string]cachedCredit
 	creditTTL time.Duration
+
+	pricingMu  sync.Mutex
+	pricing    PriceCatalog
+	pricingAt  time.Time
+	pricingTTL time.Duration
 }
 
 type cachedSnapshot struct {
@@ -191,7 +200,10 @@ func New(cfg Config) (*Client, error) {
 	if cfg.CreditTTL <= 0 {
 		cfg.CreditTTL = 5 * time.Second
 	}
-	return &Client{cfg: cfg, snapshots: map[string]cachedSnapshot{}, credits: map[string]cachedCredit{}, creditTTL: cfg.CreditTTL, now: time.Now}, nil
+	if cfg.PricingTTL <= 0 {
+		cfg.PricingTTL = 5 * time.Minute
+	}
+	return &Client{cfg: cfg, snapshots: map[string]cachedSnapshot{}, credits: map[string]cachedCredit{}, creditTTL: cfg.CreditTTL, pricingTTL: cfg.PricingTTL, now: time.Now}, nil
 }
 
 type discovery struct {

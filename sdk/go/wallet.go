@@ -26,18 +26,28 @@ type LedgerEntry struct {
 	Description        string         `json:"description"`
 	Meta               map[string]any `json:"meta,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
+	Quantity           int64          `json:"quantity"`
+	Unit               string         `json:"unit"`
+	UnitPriceMicros    int64          `json:"unit_price_micros"`
+	UnitSize           int64          `json:"unit_size"`
+	Pricing            string         `json:"pricing"`
 }
 
 // LedgerPost is what an app sends to POST /v1/ledger. The app is the
 // authenticated client id, never a field the caller chooses.
 type LedgerPost struct {
-	OrgID        string         `json:"org_id"`
-	UserID       string         `json:"user_id,omitempty"`
-	Kind         string         `json:"kind"`
-	AmountMicros int64          `json:"amount_micros"`
-	ExternalID   string         `json:"external_id"`
-	Description  string         `json:"description,omitempty"`
-	Meta         map[string]any `json:"meta,omitempty"`
+	OrgID           string         `json:"org_id"`
+	UserID          string         `json:"user_id,omitempty"`
+	Kind            string         `json:"kind"`
+	AmountMicros    int64          `json:"amount_micros"`
+	ExternalID      string         `json:"external_id"`
+	Description     string         `json:"description,omitempty"`
+	Meta            map[string]any `json:"meta,omitempty"`
+	Quantity        int64          `json:"quantity,omitempty"`
+	Unit            string         `json:"unit,omitempty"`
+	UnitPriceMicros int64          `json:"unit_price_micros,omitempty"`
+	UnitSize        int64          `json:"unit_size,omitempty"`
+	Pricing         string         `json:"pricing,omitempty"`
 }
 
 // LedgerResult is kai-auth's answer to a ledger post. On a replay Applied is

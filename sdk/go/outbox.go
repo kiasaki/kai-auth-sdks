@@ -1,6 +1,7 @@
 package kaiauth
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -34,13 +35,18 @@ CREATE INDEX IF NOT EXISTS ledger_outbox_pending ON ledger_outbox(next_attempt_a
 // OutboxEntry is one usage charge an app writes in the same transaction as
 // the product row it pays for.
 type OutboxEntry struct {
-	OrgID        string
-	UserID       string
-	Kind         string
-	AmountMicros int64
-	ExternalID   string
-	Description  string
-	Meta         map[string]any
+	OrgID           string
+	UserID          string
+	Kind            string
+	AmountMicros    int64
+	ExternalID      string
+	Description     string
+	Meta            map[string]any
+	Quantity        int64
+	Unit            string
+	UnitPriceMicros int64
+	UnitSize        int64
+	Pricing         string
 }
 
 // Execer is the piece of *sql.DB, *sql.Tx or *sqlx.Tx that EnqueueOutbox
@@ -56,9 +62,27 @@ func EnqueueOutbox(ctx context.Context, exec Execer, entry OutboxEntry) error {
 	if entry.OrgID == "" || entry.ExternalID == "" || entry.Kind == "" {
 		return errors.New("kaiauth: outbox entry needs org, kind and external id")
 	}
-	meta := entry.Meta
-	if meta == nil {
-		meta = map[string]any{}
+	meta := make(map[string]any, len(entry.Meta)+5)
+	for k, v := range entry.Meta {
+		meta[k] = v
+	}
+	// The outbox table predates metered lines, so meter fields ride in meta
+	// (which every deployed app already has) and FlushOutbox lifts them into
+	// the ledger post. No app table migration is needed to upgrade the SDK.
+	if entry.Quantity != 0 || entry.Unit != "" || entry.UnitPriceMicros != 0 || entry.UnitSize != 0 || entry.Pricing != "" {
+		meta["quantity"] = entry.Quantity
+		meta["unit"] = entry.Unit
+		meta["unit_price_micros"] = entry.UnitPriceMicros
+		unitSize := entry.UnitSize
+		if unitSize == 0 {
+			unitSize = 1
+		}
+		meta["unit_size"] = unitSize
+		pricing := entry.Pricing
+		if pricing == "" {
+			pricing = "unit"
+		}
+		meta["pricing"] = pricing
 	}
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
@@ -70,6 +94,36 @@ func EnqueueOutbox(ctx context.Context, exec Execer, entry OutboxEntry) error {
 		ON CONFLICT (org_id, external_id) DO NOTHING`,
 		entry.OrgID, entry.UserID, entry.Kind, entry.AmountMicros, entry.ExternalID, entry.Description, string(rawMeta))
 	return err
+}
+
+// meterFieldsFromMeta lifts a metered line's quantity and price out of meta into
+// the top-level ledger post fields kai-auth stores on the entry.
+func meterFieldsFromMeta(p *LedgerPost) {
+	intField := func(key string) (int64, bool) {
+		switch v := p.Meta[key].(type) {
+		case json.Number:
+			n, err := v.Int64()
+			return n, err == nil
+		case float64:
+			return int64(v), true
+		}
+		return 0, false
+	}
+	if v, ok := intField("quantity"); ok {
+		p.Quantity = v
+	}
+	if v, ok := p.Meta["unit"].(string); ok {
+		p.Unit = v
+	}
+	if v, ok := intField("unit_price_micros"); ok {
+		p.UnitPriceMicros = v
+	}
+	if v, ok := intField("unit_size"); ok {
+		p.UnitSize = v
+	}
+	if v, ok := p.Meta["pricing"].(string); ok {
+		p.Pricing = v
+	}
 }
 
 // OutboxBacklog is how many unsent ledger entries the app still holds.
@@ -110,7 +164,10 @@ func FlushOutbox(ctx context.Context, db *sql.DB, client *Client, batch int) (se
 			return sent, err
 		}
 		if len(metaRaw) > 0 {
-			_ = json.Unmarshal(metaRaw, &p.entry.Meta)
+			dec := json.NewDecoder(bytes.NewReader(metaRaw))
+			dec.UseNumber()
+			_ = dec.Decode(&p.entry.Meta)
+			meterFieldsFromMeta(&p.entry)
 		}
 		todo = append(todo, p)
 	}
