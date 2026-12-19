@@ -36,11 +36,44 @@ CREATE TABLE IF NOT EXISTS usage_rollup (
 	unit_size bigint NOT NULL DEFAULT 1,
 	price_version text NOT NULL DEFAULT '',
 	ref text NOT NULL DEFAULT '',
+	slice_posted_at timestamptz,
+	slice_finalized boolean NOT NULL DEFAULT false,
+	slice_offset_quantity bigint NOT NULL DEFAULT 0,
+	slice_offset_micros bigint NOT NULL DEFAULT 0,
 	updated_at timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (org_id, user_id, meter, day)
 );
 CREATE INDEX IF NOT EXISTS usage_rollup_due ON usage_rollup(day)
 	WHERE quantity > billed_quantity OR accrued_micros > billed_micros;
+`
+
+// MeterSliceMigration upgrades an existing usage_rollup to daily slice
+// posting. Unsent ledger_outbox usage deltas are folded back out of the billed
+// position so the slice synchronizer posts them, and days that were already
+// fully posted stay finalized without replaying the whole history.
+const MeterSliceMigration = `
+ALTER TABLE usage_rollup ADD COLUMN IF NOT EXISTS slice_posted_at timestamptz;
+ALTER TABLE usage_rollup ADD COLUMN IF NOT EXISTS slice_finalized boolean NOT NULL DEFAULT false;
+ALTER TABLE usage_rollup ADD COLUMN IF NOT EXISTS slice_offset_quantity bigint NOT NULL DEFAULT 0;
+ALTER TABLE usage_rollup ADD COLUMN IF NOT EXISTS slice_offset_micros bigint NOT NULL DEFAULT 0;
+UPDATE usage_rollup u SET
+	billed_quantity = GREATEST(0, u.billed_quantity - COALESCE(b.delta_quantity, 0)),
+	billed_micros = GREATEST(0, u.billed_micros - COALESCE(b.delta_micros, 0))
+FROM (
+	SELECT org_id, user_id,
+		COALESCE(meta->>'meter', '') AS meter,
+		(meta->>'window')::date AS day,
+		SUM(COALESCE((meta->>'delta_quantity')::bigint, 0)) AS delta_quantity,
+		SUM(-amount_micros) AS delta_micros
+	FROM ledger_outbox
+	WHERE sent_at IS NULL AND kind='usage' AND meta ? 'window' AND meta ? 'meter'
+	GROUP BY 1,2,3,4
+) b
+WHERE u.org_id=b.org_id AND u.user_id=b.user_id AND u.meter=b.meter AND u.day=b.day;
+DELETE FROM ledger_outbox WHERE sent_at IS NULL AND kind='usage';
+UPDATE usage_rollup SET slice_finalized=true
+WHERE day < (now() AT TIME ZONE 'UTC')::date
+	AND quantity <= billed_quantity AND accrued_micros <= billed_micros;
 `
 
 // DefaultCloseGrace is how long after UTC midnight a scheduler waits before
@@ -197,6 +230,10 @@ type Meter struct {
 
 	pricesMu sync.Mutex
 	fetched  PriceCatalog
+
+	sliceMu      sync.Mutex
+	sliceFail    map[string]sliceBackoff
+	failAttempts map[string]int
 }
 
 func (m *Meter) now() time.Time {
@@ -493,9 +530,11 @@ type Pending struct {
 // PendingMicros reads the recorded-but-unbilled balance from the rollup.
 func PendingMicros(ctx context.Context, db *sql.DB, orgID, userID string) (Pending, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT user_id, pricing, quantity, accrued_micros, billed_quantity, billed_micros, unit_price_micros, unit_size
+		SELECT user_id, pricing, quantity - slice_offset_quantity, accrued_micros - slice_offset_micros,
+			billed_quantity, billed_micros, unit_price_micros, unit_size
 		FROM usage_rollup
-		WHERE org_id=$1 AND (quantity > billed_quantity OR accrued_micros > billed_micros)`, orgID)
+		WHERE org_id=$1 AND (quantity - slice_offset_quantity > billed_quantity
+			OR accrued_micros - slice_offset_micros > billed_micros)`, orgID)
 	if err != nil {
 		return Pending{}, err
 	}
@@ -506,6 +545,12 @@ func PendingMicros(ctx context.Context, db *sql.DB, orgID, userID string) (Pendi
 		var q, accrued, billedQ, billed, unitPrice, unitSize int64
 		if err := rows.Scan(&user, &pricing, &q, &accrued, &billedQ, &billed, &unitPrice, &unitSize); err != nil {
 			return Pending{}, err
+		}
+		if q < 0 {
+			q = 0
+		}
+		if accrued < 0 {
+			accrued = 0
 		}
 		left := dueMicros(pricing, q, accrued, unitPrice, unitSize) - billed
 		if left <= 0 {
@@ -609,16 +654,27 @@ func closeRow(ctx context.Context, tx *sql.Tx, orgID, userID, meter string, day 
 		unitSizeN                          int64
 		priceVersion, ref                  string
 		unitPrice                          int64
+		offsetQ, offsetMicros              int64
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT quantity, accrued_micros, billed_quantity, billed_micros,
-			pricing, unit, unit_price_micros, unit_size, price_version, ref
+			pricing, unit, unit_price_micros, unit_size, price_version, ref,
+			slice_offset_quantity, slice_offset_micros
 		FROM usage_rollup
 		WHERE org_id=$1 AND user_id=$2 AND meter=$3 AND day=$4
 		FOR UPDATE`, orgID, userID, meter, day).Scan(
-		&quantity, &accrued, &billedQ, &billed, &pricing, &unit, &unitPrice, &unitSizeN, &priceVersion, &ref)
+		&quantity, &accrued, &billedQ, &billed, &pricing, &unit, &unitPrice, &unitSizeN, &priceVersion, &ref,
+		&offsetQ, &offsetMicros)
 	if err != nil {
 		return false, err
+	}
+	quantity -= offsetQ
+	if quantity < 0 {
+		quantity = 0
+	}
+	accrued -= offsetMicros
+	if accrued < 0 {
+		accrued = 0
 	}
 	due := dueMicros(pricing, quantity, accrued, unitPrice, unitSizeN)
 	delta := due - billed
@@ -682,7 +738,8 @@ func (m *Meter) CloseDue(ctx context.Context, through time.Time) (int, error) {
 	last = time.Date(last.Year(), last.Month(), last.Day(), 0, 0, 0, 0, time.UTC)
 	rows, err := m.DB.QueryContext(ctx, `
 		SELECT org_id, user_id, meter, day FROM usage_rollup
-		WHERE day <= $1 AND (quantity > billed_quantity OR accrued_micros > billed_micros)
+		WHERE day <= $1 AND (quantity - slice_offset_quantity > billed_quantity
+			OR accrued_micros - slice_offset_micros > billed_micros)
 		ORDER BY day, org_id, user_id, meter`, last)
 	if err != nil {
 		return 0, err

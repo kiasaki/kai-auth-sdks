@@ -37,6 +37,15 @@ type Fake struct {
 	ledger     map[string]map[string]kaiauth.LedgerEntry // org -> app+external
 	ledgerSeq  int64
 	entries    []kaiauth.LedgerEntry
+	slices     map[string]*fakeSlice
+}
+
+type fakeSlice struct {
+	entry     kaiauth.LedgerEntry
+	index     int
+	revision  int
+	finalized bool
+	observed  time.Time
 }
 
 type fakeCredit struct {
@@ -54,6 +63,7 @@ func NewFake() *Fake {
 		identities: map[string]string{},
 		credits:    map[string]fakeCredit{},
 		ledger:     map[string]map[string]kaiauth.LedgerEntry{},
+		slices:     map[string]*fakeSlice{},
 	}
 }
 
@@ -133,6 +143,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/ledger":
 		f.servePostLedger(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/ledger/slices":
+		f.servePostLedgerSlice(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/users/"):
 		f.serveUser(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/orgs/by-identity/"):
@@ -215,6 +227,107 @@ func (f *Fake) servePostLedger(w http.ResponseWriter, r *http.Request) {
 	byOrg[key] = row
 	f.entries = append(f.entries, row)
 	writeFakeJSON(w, http.StatusOK, kaiauth.LedgerResult{Entry: row, Applied: true, BalanceMicros: st.balance})
+}
+
+func (f *Fake) servePostLedgerSlice(w http.ResponseWriter, r *http.Request) {
+	var p kaiauth.SlicePost
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.OrgID == "" || p.Day == "" || p.Meter == "" ||
+		p.AmountMicros > 0 || p.Quantity < 0 || (p.AmountMicros == 0 && p.Quantity == 0) {
+		writeFakeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": map[string]string{"code": "validation_failed"}})
+		return
+	}
+	app, _, _ := r.BasicAuth()
+	if app == "" {
+		app = "app"
+	}
+	scope := "org"
+	if p.UserID != "" {
+		scope = "user:" + p.UserID
+	}
+	unitSize := p.UnitSize
+	if unitSize <= 0 {
+		unitSize = 1
+	}
+	pricing := p.Pricing
+	if pricing == "" {
+		pricing = "unit"
+	}
+	key := app + "\x00" + p.OrgID + "\x00" + p.Day + "\x00" + scope + "\x00" + p.Meter
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.creditState(p.OrgID)
+	existing := f.slices[key]
+	same := existing != nil && existing.entry.Quantity == p.Quantity && existing.entry.AmountMicros == p.AmountMicros &&
+		existing.entry.Unit == p.Unit && existing.entry.Pricing == pricing &&
+		existing.entry.UnitPriceMicros == p.UnitPriceMicros && existing.entry.UnitSize == unitSize
+	if existing != nil && !same && !existing.observed.IsZero() && !p.ObservedAt.IsZero() && p.ObservedAt.Before(existing.observed) {
+		writeFakeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "stale_snapshot"}})
+		return
+	}
+	if same {
+		applied := false
+		if p.Final && !existing.finalized {
+			existing.finalized = true
+			existing.revision++
+			existing.entry.Revision = existing.revision
+			fin := true
+			existing.entry.Finalized = &fin
+			f.entries[existing.index] = existing.entry
+			applied = true
+		}
+		writeFakeJSON(w, http.StatusOK, kaiauth.SliceResult{Entry: existing.entry, Applied: applied, BalanceMicros: st.balance, Revision: existing.revision, Finalized: existing.finalized})
+		return
+	}
+	if existing != nil && existing.finalized && !p.Revise {
+		writeFakeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "slice_finalized"}})
+		return
+	}
+	delta := p.AmountMicros
+	if existing != nil {
+		delta = p.AmountMicros - existing.entry.AmountMicros
+	}
+	st.balance += delta
+	st.byApp[app] += delta
+	f.credits[p.OrgID] = st
+	var userID *string
+	if p.UserID != "" {
+		u := p.UserID
+		userID = &u
+	}
+	fin := p.Final || (existing != nil && existing.finalized)
+	finValue := fin
+	finPtr := &finValue
+	entry := kaiauth.LedgerEntry{
+		ID: "slice:1", OrgID: p.OrgID, App: app, UserID: userID, Kind: "usage",
+		AmountMicros: p.AmountMicros, BalanceAfterMicros: st.balance,
+		ExternalID:  "slice:" + p.Day + ":" + scope + ":" + p.Meter,
+		Description: p.Day + " " + p.Meter, Meta: p.Meta,
+		CreatedAt: time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC),
+		Quantity:  p.Quantity, Unit: p.Unit, UnitPriceMicros: p.UnitPriceMicros,
+		UnitSize: unitSize, Pricing: pricing, Slice: true, SliceDay: p.Day, Meter: p.Meter,
+		Finalized: finPtr,
+	}
+	if existing == nil {
+		f.ledgerSeq++
+		entry.ID = "slice:" + Int64String(f.ledgerSeq)
+		entry.Revision = 1
+		existing = &fakeSlice{entry: entry, index: len(f.entries), revision: 1, finalized: fin}
+		f.slices[key] = existing
+		f.entries = append(f.entries, entry)
+	} else {
+		existing.entry = entry
+		existing.revision++
+		existing.finalized = fin
+		entry.Revision = existing.revision
+		entry.ID = f.entries[existing.index].ID
+		existing.entry.ID = entry.ID
+		existing.entry.Revision = entry.Revision
+		f.entries[existing.index] = existing.entry
+	}
+	if !p.ObservedAt.IsZero() {
+		existing.observed = p.ObservedAt.UTC()
+	}
+	writeFakeJSON(w, http.StatusCreated, kaiauth.SliceResult{Entry: existing.entry, Applied: true, BalanceMicros: st.balance, Revision: existing.revision, Finalized: existing.finalized})
 }
 
 func Int64String(n int64) string {

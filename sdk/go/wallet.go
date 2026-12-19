@@ -31,6 +31,11 @@ type LedgerEntry struct {
 	UnitPriceMicros    int64          `json:"unit_price_micros"`
 	UnitSize           int64          `json:"unit_size"`
 	Pricing            string         `json:"pricing"`
+	Slice              bool           `json:"slice,omitempty"`
+	SliceDay           string         `json:"slice_day,omitempty"`
+	Meter              string         `json:"meter,omitempty"`
+	Revision           int            `json:"revision,omitempty"`
+	Finalized          *bool          `json:"finalized,omitempty"`
 }
 
 // LedgerPost is what an app sends to POST /v1/ledger. The app is the
