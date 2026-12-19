@@ -215,23 +215,28 @@ func (m *Meter) PublishDueSlices(ctx context.Context, now time.Time, grace time.
 		delete(m.sliceFail, key)
 		delete(m.failAttempts, key)
 		m.sliceMu.Unlock()
-		update, uerr := m.DB.ExecContext(ctx, `UPDATE usage_rollup
-			SET billed_quantity=$1, billed_micros=$2, slice_posted_at=$3, slice_finalized=$4
-			WHERE org_id=$5 AND user_id=$6 AND meter=$7 AND day=$8 AND updated_at=$9`,
-			effectiveQuantity, due, now, final, r.org, r.user, r.meter, r.day, r.updatedAt)
+		var finalizedNow bool
+		uerr := m.DB.QueryRowContext(ctx, `UPDATE usage_rollup
+			SET billed_quantity=GREATEST(billed_quantity,$1),
+				billed_micros=GREATEST(billed_micros,$2),
+				slice_posted_at=$3,
+				slice_finalized = slice_finalized OR (updated_at=$9 AND $4)
+			WHERE org_id=$5 AND user_id=$6 AND meter=$7 AND day=$8
+				AND slice_offset_quantity=$10 AND slice_offset_micros=$11
+			RETURNING slice_finalized`,
+			effectiveQuantity, due, now, final, r.org, r.user, r.meter, r.day, r.updatedAt, r.offsetQ, r.offsetMicros).Scan(&finalizedNow)
+		if errors.Is(uerr, sql.ErrNoRows) {
+			continue
+		}
 		if uerr != nil {
 			if firstErr == nil {
 				firstErr = uerr
 			}
 			continue
 		}
-		if affected, _ := update.RowsAffected(); affected > 0 {
-			posted++
-			if final && !r.finalized && res.Finalized {
-				finalized++
-			} else if final && !r.finalized {
-				finalized++
-			}
+		posted++
+		if final && !r.finalized && finalizedNow && res.Finalized {
+			finalized++
 		}
 	}
 	return posted, finalized, firstErr
@@ -407,22 +412,27 @@ func PublishSliceOutbox(ctx context.Context, db *sql.DB, client *Client, now tim
 				r.org, r.user, r.meter, r.day, now.Add(backoff), sendErr.Error())
 			continue
 		}
-		update, uerr := db.ExecContext(ctx, `UPDATE ledger_slice_outbox SET
-			posted_quantity=$5, posted_amount_micros=$6, finalized=$7,
+		var finalizedNow bool
+		uerr := db.QueryRowContext(ctx, `UPDATE ledger_slice_outbox SET
+			posted_quantity=GREATEST(posted_quantity,$5),
+			posted_amount_micros=LEAST(posted_amount_micros,$6),
+			finalized = finalized OR (updated_at=$9 AND $7),
 			posted_at=$8, attempts=0, last_error=''
-			WHERE org_id=$1 AND user_id=$2 AND meter=$3 AND day=$4 AND updated_at=$9`,
-			r.org, r.user, r.meter, r.day, r.quantity, r.amount, final, now, r.updatedAt)
+			WHERE org_id=$1 AND user_id=$2 AND meter=$3 AND day=$4
+			RETURNING finalized`,
+			r.org, r.user, r.meter, r.day, r.quantity, r.amount, final, now, r.updatedAt).Scan(&finalizedNow)
+		if errors.Is(uerr, sql.ErrNoRows) {
+			continue
+		}
 		if uerr != nil {
 			if firstErr == nil {
 				firstErr = uerr
 			}
 			continue
 		}
-		if affected, _ := update.RowsAffected(); affected > 0 {
-			posted++
-			if final && !r.finalized {
-				finalized++
-			}
+		posted++
+		if final && !r.finalized && finalizedNow {
+			finalized++
 		}
 	}
 	return posted, finalized, firstErr
